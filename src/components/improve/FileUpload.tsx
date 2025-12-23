@@ -3,6 +3,7 @@ import { Upload, FileText, X, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { useToast } from "@/hooks/use-toast";
+import { supabase } from "@/integrations/supabase/client";
 
 interface FileUploadProps {
   onFileContent: (content: string, fileName: string) => void;
@@ -27,29 +28,65 @@ export function FileUpload({ onFileContent, isLoading }: FileUploadProps) {
 
   const extractTextFromFile = async (file: File): Promise<string> => {
     const fileType = file.type;
+    const fileName = file.name.toLowerCase();
     
-    if (fileType === "text/plain" || file.name.endsWith('.txt')) {
+    // For plain text files, read directly
+    if (fileType === "text/plain" || fileName.endsWith('.txt')) {
       return await file.text();
     }
     
-    // For PDF and DOCX, we'll send to backend for parsing
-    // For now, let's read as text if possible or prompt user
-    try {
-      const text = await file.text();
-      if (text && text.trim().length > 0) {
-        return text;
+    // For PDF and DOCX, send to backend for parsing
+    if (
+      fileType === "application/pdf" || 
+      fileName.endsWith('.pdf') ||
+      fileType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
+      fileName.endsWith('.docx')
+    ) {
+      console.log("Sending file to parse-resume function...");
+      
+      const formData = new FormData();
+      formData.append("file", file);
+      
+      // Call the parse-resume edge function
+      const response = await fetch(
+        `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/parse-resume`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY}`,
+          },
+          body: formData,
+        }
+      );
+      
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.error || `Failed to parse file: ${response.status}`);
       }
-    } catch {
-      // File is binary
+      
+      const result = await response.json();
+      
+      if (!result.success) {
+        throw new Error(result.error || "Failed to extract text from file");
+      }
+      
+      if (!result.extractedText || result.extractedText.length < 50) {
+        throw new Error("Could not extract enough readable text. Please paste your resume text directly.");
+      }
+      
+      // Show a warning if the content doesn't look like a resume
+      if (!result.looksLikeResume) {
+        toast({
+          title: "Content extracted",
+          description: "The extracted text may not be a complete resume. Please review and edit if needed.",
+        });
+      }
+      
+      console.log(`Successfully extracted ${result.characterCount} characters from ${result.fileType}`);
+      return result.extractedText;
     }
 
-    // Return a placeholder - in production, this would go to a parsing service
-    toast({
-      title: "File format note",
-      description: "For best results with PDF/DOCX, please paste your resume text directly or upload a .txt file.",
-    });
-    
-    return `[Content from ${file.name} - Please paste your resume text in the text area below for best results]`;
+    throw new Error("Unsupported file type");
   };
 
   const processFile = async (selectedFile: File) => {
@@ -59,10 +96,12 @@ export function FileUpload({ onFileContent, isLoading }: FileUploadProps) {
       "text/plain",
     ];
 
-    if (!validTypes.includes(selectedFile.type) && 
-        !selectedFile.name.endsWith('.pdf') && 
-        !selectedFile.name.endsWith('.docx') &&
-        !selectedFile.name.endsWith('.txt')) {
+    const fileName = selectedFile.name.toLowerCase();
+    const isValidExtension = fileName.endsWith('.pdf') || 
+                             fileName.endsWith('.docx') || 
+                             fileName.endsWith('.txt');
+
+    if (!validTypes.includes(selectedFile.type) && !isValidExtension) {
       toast({
         title: "Invalid file type",
         description: "Please upload a PDF, DOCX, or TXT file.",
@@ -85,13 +124,25 @@ export function FileUpload({ onFileContent, isLoading }: FileUploadProps) {
 
     try {
       const content = await extractTextFromFile(selectedFile);
-      onFileContent(content, selectedFile.name);
+      
+      if (content && content.trim().length > 0) {
+        onFileContent(content, selectedFile.name);
+        toast({
+          title: "Resume uploaded successfully",
+          description: `Extracted ${content.length} characters from ${selectedFile.name}`,
+        });
+      } else {
+        throw new Error("No content extracted from file");
+      }
     } catch (error) {
+      console.error("Error extracting text:", error);
       toast({
         title: "Error reading file",
-        description: "Could not read the file. Please try again.",
+        description: error instanceof Error ? error.message : "Could not read the file. Please paste your resume text directly.",
         variant: "destructive",
       });
+      // Clear the file on error
+      setFile(null);
     } finally {
       setExtracting(false);
     }
@@ -143,20 +194,32 @@ export function FileUpload({ onFileContent, isLoading }: FileUploadProps) {
 
         <div className="flex flex-col items-center gap-3">
           {extracting ? (
-            <Loader2 className="h-10 w-10 text-primary animate-spin" />
+            <>
+              <Loader2 className="h-10 w-10 text-primary animate-spin" />
+              <div>
+                <p className="font-medium text-foreground">
+                  Extracting content...
+                </p>
+                <p className="text-sm text-muted-foreground mt-1">
+                  Parsing your resume file
+                </p>
+              </div>
+            </>
           ) : (
-            <div className="flex h-14 w-14 items-center justify-center rounded-full bg-primary/10">
-              <Upload className="h-7 w-7 text-primary" />
-            </div>
+            <>
+              <div className="flex h-14 w-14 items-center justify-center rounded-full bg-primary/10">
+                <Upload className="h-7 w-7 text-primary" />
+              </div>
+              <div>
+                <p className="font-medium text-foreground">
+                  Drop your resume here
+                </p>
+                <p className="text-sm text-muted-foreground mt-1">
+                  or click to browse (PDF, DOCX, TXT)
+                </p>
+              </div>
+            </>
           )}
-          <div>
-            <p className="font-medium text-foreground">
-              {extracting ? "Extracting content..." : "Drop your resume here"}
-            </p>
-            <p className="text-sm text-muted-foreground mt-1">
-              or click to browse (PDF, DOCX, TXT)
-            </p>
-          </div>
         </div>
       </div>
 
@@ -175,7 +238,7 @@ export function FileUpload({ onFileContent, isLoading }: FileUploadProps) {
             variant="ghost"
             size="icon"
             onClick={removeFile}
-            disabled={isLoading}
+            disabled={isLoading || extracting}
           >
             <X className="h-4 w-4" />
           </Button>
