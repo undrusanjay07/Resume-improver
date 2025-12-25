@@ -17,7 +17,6 @@ function extractTextFromPDF(buffer: Uint8Array): string {
   if (textInParens) {
     for (const match of textInParens) {
       const text = match.slice(1, -1);
-      // Filter out binary garbage - keep only printable ASCII and common chars
       if (text.length > 2 && /^[\x20-\x7E\s]+$/.test(text)) {
         textParts.push(text);
       }
@@ -28,7 +27,6 @@ function extractTextFromPDF(buffer: Uint8Array): string {
   const btEtBlocks = content.match(/BT[\s\S]*?ET/g);
   if (btEtBlocks) {
     for (const block of btEtBlocks) {
-      // Extract Tj and TJ operators (text showing operators)
       const tjMatches = block.match(/\(([^)]+)\)\s*Tj/g);
       if (tjMatches) {
         for (const tj of tjMatches) {
@@ -39,7 +37,6 @@ function extractTextFromPDF(buffer: Uint8Array): string {
         }
       }
       
-      // TJ arrays
       const tjArrays = block.match(/\[(.*?)\]\s*TJ/g);
       if (tjArrays) {
         for (const arr of tjArrays) {
@@ -59,10 +56,8 @@ function extractTextFromPDF(buffer: Uint8Array): string {
 
   // Method 3: Look for readable text patterns directly in the content
   const readableLines = content.split('\n').filter(line => {
-    // Look for lines that appear to be resume content
     const cleaned = line.trim();
     if (cleaned.length < 5 || cleaned.length > 500) return false;
-    // Must be mostly printable characters
     const printableRatio = (cleaned.match(/[\x20-\x7E]/g)?.length || 0) / cleaned.length;
     return printableRatio > 0.9;
   });
@@ -81,14 +76,11 @@ function extractTextFromPDF(buffer: Uint8Array): string {
 // DOCX is a ZIP file with XML content
 async function extractTextFromDOCX(buffer: Uint8Array): Promise<string> {
   try {
-    // DOCX files are ZIP archives - we need to find the document.xml content
     const decoder = new TextDecoder("utf-8", { fatal: false });
     const content = decoder.decode(buffer);
     
-    // Look for XML text content patterns
     const textParts: string[] = [];
     
-    // Match <w:t> tags which contain text in DOCX XML
     const wtMatches = content.match(/<w:t[^>]*>([^<]+)<\/w:t>/g);
     if (wtMatches) {
       for (const match of wtMatches) {
@@ -99,12 +91,10 @@ async function extractTextFromDOCX(buffer: Uint8Array): Promise<string> {
       }
     }
     
-    // Also try matching general text between XML tags
     const generalTextMatches = content.match(/>([^<]{2,})</g);
     if (generalTextMatches && textParts.length === 0) {
       for (const match of generalTextMatches) {
         const text = match.slice(1, -1).trim();
-        // Filter out XML-like content and keep readable text
         if (text.length > 2 && 
             !text.includes('=') && 
             !text.startsWith('xml') &&
@@ -125,10 +115,72 @@ async function extractTextFromDOCX(buffer: Uint8Array): Promise<string> {
   }
 }
 
+// OCR using Lovable AI Vision model for image-based PDFs
+async function extractTextWithOCR(buffer: Uint8Array, fileName: string): Promise<string> {
+  console.log("Attempting OCR extraction using AI vision model...");
+  
+  try {
+    // Convert buffer to base64
+    const base64 = btoa(String.fromCharCode(...buffer));
+    const mimeType = fileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/png';
+    const dataUrl = `data:${mimeType};base64,${base64}`;
+    
+    const response = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${Deno.env.get("LOVABLE_API_KEY")}`,
+      },
+      body: JSON.stringify({
+        model: "google/gemini-2.5-flash",
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: `You are an OCR system. Extract ALL text from this resume document image/PDF. 
+                
+Preserve the structure as much as possible:
+- Keep section headers (like EXPERIENCE, EDUCATION, SKILLS)
+- Keep bullet points as separate lines
+- Keep contact information together
+- Preserve dates and locations
+
+Return ONLY the extracted text content, nothing else. No commentary, no formatting instructions - just the raw text from the resume.`
+              },
+              {
+                type: "image_url",
+                image_url: {
+                  url: dataUrl
+                }
+              }
+            ]
+          }
+        ],
+        max_tokens: 4000
+      })
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.error("OCR API error:", response.status, errorText);
+      return "";
+    }
+
+    const data = await response.json();
+    const extractedText = data.choices?.[0]?.message?.content || "";
+    
+    console.log(`OCR extracted ${extractedText.length} characters`);
+    return cleanAndNormalizeText(extractedText);
+  } catch (error) {
+    console.error("OCR extraction error:", error);
+    return "";
+  }
+}
+
 function cleanAndNormalizeText(text: string): string {
-  // Use string methods instead of regex for problematic characters
   let cleaned = text
-    // Decode common PDF escape sequences
     .split('\\n').join('\n')
     .split('\\r').join('')
     .split('\\t').join('\t')
@@ -136,16 +188,10 @@ function cleanAndNormalizeText(text: string): string {
     .split('\\)').join(')')
     .split('\\\\').join('\\');
   
-  // Remove non-printable characters except newlines and tabs
   cleaned = cleaned.replace(/[^\x20-\x7E\n\t]/g, ' ');
-  
-  // Normalize multiple spaces
   cleaned = cleaned.replace(/[ \t]+/g, ' ');
-  
-  // Normalize multiple newlines
   cleaned = cleaned.replace(/\n{3,}/g, '\n\n');
   
-  // Clean up lines
   return cleaned
     .split('\n')
     .map(line => line.trim())
@@ -155,7 +201,6 @@ function cleanAndNormalizeText(text: string): string {
 }
 
 function detectResumeStructure(text: string): boolean {
-  // Check if the extracted text looks like a resume
   const resumeKeywords = [
     /experience/i,
     /education/i,
@@ -183,7 +228,6 @@ function detectResumeStructure(text: string): boolean {
     }
   }
   
-  // If at least 3 resume-related keywords are found, it's likely a resume
   return matchCount >= 3;
 }
 
@@ -219,12 +263,24 @@ serve(async (req) => {
     
     let extractedText = "";
     let fileType = "";
+    let usedOCR = false;
 
     // Detect file type
     if (fileName.endsWith(".pdf") || file.type === "application/pdf") {
       fileType = "pdf";
       console.log("Extracting text from PDF...");
       extractedText = extractTextFromPDF(buffer);
+      
+      // If text extraction failed or yielded minimal content, try OCR
+      if (!extractedText || extractedText.length < 100 || !detectResumeStructure(extractedText)) {
+        console.log("Text extraction insufficient, attempting OCR...");
+        const ocrText = await extractTextWithOCR(buffer, file.name);
+        if (ocrText && ocrText.length > extractedText.length) {
+          extractedText = ocrText;
+          usedOCR = true;
+          console.log("OCR extraction successful");
+        }
+      }
     } else if (
       fileName.endsWith(".docx") || 
       file.type === "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -246,17 +302,15 @@ serve(async (req) => {
     // Clean and normalize the extracted text
     extractedText = cleanAndNormalizeText(extractedText);
 
-    console.log(`Extracted ${extractedText.length} characters from ${fileType}`);
+    console.log(`Extracted ${extractedText.length} characters from ${fileType}${usedOCR ? ' (via OCR)' : ''}`);
 
     // Validate extraction
     if (!extractedText || extractedText.length < 50) {
       console.log("Extraction failed or too short, attempting fallback...");
       
-      // Fallback: try to read any readable content
       const decoder = new TextDecoder("utf-8", { fatal: false });
       const rawContent = decoder.decode(buffer);
       
-      // Extract any readable sentences
       const sentences = rawContent.match(/[A-Z][^.!?]*[.!?]/g);
       if (sentences && sentences.length > 5) {
         extractedText = cleanAndNormalizeText(sentences.join(' '));
@@ -266,7 +320,7 @@ serve(async (req) => {
     if (!extractedText || extractedText.length < 50) {
       return new Response(
         JSON.stringify({ 
-          error: "Could not extract readable text from the file. The file may be image-based or encrypted. Please paste your resume text directly.",
+          error: "Could not extract readable text from the file. The file may be corrupted or in an unsupported format. Please paste your resume text directly.",
           extractedText: "",
           success: false
         }),
@@ -274,10 +328,9 @@ serve(async (req) => {
       );
     }
 
-    // Check if it looks like a resume
     const looksLikeResume = detectResumeStructure(extractedText);
     
-    console.log(`Text extraction successful. Looks like resume: ${looksLikeResume}`);
+    console.log(`Text extraction successful. Looks like resume: ${looksLikeResume}, Used OCR: ${usedOCR}`);
 
     return new Response(
       JSON.stringify({ 
@@ -285,6 +338,7 @@ serve(async (req) => {
         success: true,
         fileType,
         looksLikeResume,
+        usedOCR,
         characterCount: extractedText.length
       }),
       { headers: { ...corsHeaders, "Content-Type": "application/json" } }
